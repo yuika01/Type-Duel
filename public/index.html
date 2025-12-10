@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>Type Duel</title>
+  <style>
+    body { font-family: sans-serif; margin-bottom:100px; }
+    #playerInfo, #opponentInfo {
+      position: fixed; top: 10px; background: #eee;
+      padding: 8px 12px; border-radius: 6px; font-weight: bold;
+    }
+    #playerInfo { right: 10px; }
+    #opponentInfo { left: 10px; }
+
+    #title { text-align:center; margin-top:20px; font-size:2.2em; color:#333; }
+    #rules { margin:20px; padding:10px; border:1px solid #ccc; background:#f9f9f9; }
+
+    #log {
+     margin-top:120px;
+      max-height:300px;
+      overflow-y:auto;
+      border:1px solid #ccc;
+      padding:8px;
+      background:#fafafa;
+    }
+
+    /* メインログ色統一 */
+    .attack { color:black; font-weight:bold; }
+    .defend { color:blue; font-weight:bold; }
+    .system { color:gray; }
+    .winner { color:green; font-weight:bold; }
+
+      /* HP bars */
+    .hp-bar-container {
+      width: 220px; height: 20px; background: #ddd;
+      border: 1px solid #333; margin: 5px 0; border-radius: 4px;
+    }
+    .hp-bar {
+      height: 100%; width: 100%;
+      transition: width 0.4s ease, background-color 0.4s ease;
+      border-radius: 4px; text-align: center; line-height: 20px;
+      font-size: 14px; font-weight: bold; color: white;
+    }
+    #hpBars { display:flex; justify-content:space-between; margin: 14px 0; }
+    .hp-side { width:45%; }
+
+    /* 入力欄固定 */
+    #controls {
+      position: fixed;
+      bottom: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #fff;
+      padding: 10px;
+      border-top: 1px solid #ccc;
+      width: 100%;
+      max-width: 600px;
+    }
+    #controls input { width:240px; padding:6px; }
+    #controls button { margin-left:6px; padding:6px 10px; }
+
+    /* 攻撃ログ専用窓 */
+    #attackLog {
+      position: fixed;
+      bottom: 120px;  /* 入力欄の上に配置 */
+      right: 10px;
+      width: 200px;
+      max-height: 200px;
+      overflow-y: auto;
+      border: 1px solid #ccc;
+      background: #fff;
+      padding: 6px;
+      font-size: 14px;
+      }
+    #attackLog .me { color: blue; font-weight: bold; }
+    #attackLog .opponent { color: red; font-weight: bold; }
+
+    #gameOverModal {
+      display:none; position:fixed; top:0; left:0; width:100%; height:100%;
+      background: rgba(0,0,0,0.7); color:white; font-size:2em; font-weight:bold;
+      text-align:center; padding-top:30vh; z-index:9999;
+    }
+  </style>
+</head>
+<body>
+  <div id="title">Type Duel</div>
+  <div id="rules">
+    <h2>ルール説明</h2>
+    <ul>
+      <li>プレイヤーは自由に英小文字のみ・5文字以下のワードを入力して送信。</li>
+      <li>相手が同じワードを打てば防御成功。</li>
+      <li>防御できなければHPが2減る（初期HPは50）。</li>
+      <li>どちらかのHPが0になったら終了。</li>
+    </ul>
+     </div>
+
+  <label>プレイヤー名: <input id="playerName" /></label>
+  <label style="margin-left:12px;">ルームID: <input id="roomId" /></label>
+  <button onclick="join()">参加する</button>
+
+  <div id="playerInfo" style="display:none;"></div>
+  <div id="opponentInfo" style="display:none;"></div>
+
+  <div id="hpBars">
+    <div class="hp-side">
+      <div>相手のHP</div>
+      <div class="hp-bar-container"><div id="oppHpBar" class="hp-bar">50</div></div>
+    </div>
+    <div class="hp-side">
+      <div>あなたのHP</div>
+      <div class="hp-bar-container"><div id="myHpBar" class="hp-bar">50</div></div>
+    </div>
+  </div>
+
+  <div id="log"></div>
+
+  <!-- 攻撃ログ専用窓 -->
+  <div id="attackLog"></div>
+
+  <div id="controls" style="display:none;">
+    <input id="wordInput" placeholder="英小文字のみ・5文字以下" />
+    <button id="sendBtn">送信</button>
+  </div>
+
+  <button id="restartBtn" style="display:none;" onclick="restart()">再戦する</button>
+  <button id="shareBtn" style="display:none;" onclick="copyShareLink()">共有リンクをコピー</button>
+
+   <div id="gameOverModal"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    let playerName = "";
+    let roomId = "";
+    let myRole = "";
+
+    window.addEventListener("DOMContentLoaded", () => {
+      const params = new URLSearchParams(window.location.search);
+      const roomFromUrl = params.get("room");
+      if (roomFromUrl) document.getElementById("roomId").value = roomFromUrl;
+      const nameFromUrl = params.get("name");
+      if (nameFromUrl) document.getElementById("playerName").value = nameFromUrl;
+
+       document.getElementById("sendBtn").addEventListener("click", onSend);
+      document.getElementById("wordInput").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") onSend();
+      });
+    });
+
+    function join() {
+      playerName = document.getElementById("playerName").value.trim();
+      roomId = document.getElementById("roomId").value.trim();
+      if (!playerName || !roomId) return alert("名前とルームIDを入力してね");
+
+      socket.emit("joinRoom", { roomId, playerName });
+      document.getElementById("controls").style.display = "block";
+      document.getElementById("shareBtn").style.display = "inline-block";
+    }
+
+    socket.on("assignedRole", (data) => {
+      myRole = data.role;
+      playerName = data.name;
+      const info = document.getElementById("playerInfo");
+      info.style.display = "block";
+      info.textContent = `あなた: ${playerName} (プレイヤー${myRole})`;
+      addLog(`あなたはプレイヤー ${myRole} (${playerName})`, "system");
+    });
+
+    socket.on("message", (msg) => addLog(msg, "system"));
+
+    socket.on("stateUpdate", (state) => {
+      const opponentKey = myRole === "A" ? "B" : "A";
+        if (state.hp[opponentKey]) {
+        const oppInfo = document.getElementById("opponentInfo");
+        oppInfo.style.display = "block";
+        oppInfo.textContent = `相手: ${state.hp[opponentKey].name} (プレイヤー${opponentKey})`;
+      }
+      updateHpBar("myHpBar", state.hp[myRole].hp, true);
+      updateHpBar("oppHpBar", state.hp[opponentKey].hp, false);
+    });
+
+    // 攻撃ワード通知（即座に右下ログへ追加）
+    socket.on("attackWord", ({ attacker, word }) => {
+      const isMine = (attacker === myRole);
+      addAttackLog(word, isMine);
+    });
+
+     socket.on("defenseOutcome", ({ success, attacker, defender, word, hp }) => {
+      const text = success
+        ? `防御成功：${defender} が「${word}」を打ち返した`
+        : `防御失敗：${defender} が「${word}」を打てずHP -2`;
+      addLog(text, success ? "defend" : "attack");
+
+      const opponentKey = myRole === "A" ? "B" : "A";
+      updateHpBar("myHpBar", hp[myRole], true);
+      updateHpBar("oppHpBar", hp[opponentKey], false);
+    });
+
+    socket.on("gameOver", (data) => {
+      addLog(`★ 勝者: ${data.winner} ★`, "winner");
+      document.getElementById("restartBtn").style.display = "inline-block";
+
+      const modal = document.getElementById("gameOverModal");
+      modal.textContent = `ゲームオーバー！ 勝者: ${data.winner}`;
+      modal.style.display = "block";
+      setTimeout(() => { modal.style.display = "none"; }, 3000);
+    });
+
+     socket.on("restartGame", () => {
+      document.getElementById("log").innerHTML = "";
+      document.getElementById("attackLog").innerHTML = "";
+      addLog("=== 再戦開始 ===", "system");
+      document.getElementById("gameOverModal").style.display = "none";
+      updateHpBar("myHpBar", 50, true);
+      updateHpBar("oppHpBar", 50, false);
+    });
+
+    socket.on("opponentLeft", () => {
+      addLog("相手が退出しました", "system");
+      document.getElementById("restartBtn").style.display = "none";
+    });
+
+ function onSend() {
+      const input = document.getElementById("wordInput");
+      const val = input.value.trim();
+      if (!/^[a-z]{1,5}$/.test(val)) {
+        return alert("英小文字のみ・5文字以下で入力してください");
+      }
+      socket.emit("sendWord", { roomId, word: val });
+      input.value = "";
+      input.focus();
+    }
+
+    function addLog(text, type) {
+      const log = document.getElementById("log");
+      const div = document.createElement("div");
+      div.textContent = text;
+      if (type) div.classList.add(type);
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function addAttackLog(word, isMine) {
+      const log = document.getElementById("attackLog");
+      const div = document.createElement("div");
+      div.textContent = word;
+      div.classList.add(isMine ? "me" : "opponent");
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+    }
+
+    function copyShareLink() {
+      const url = `${window.location.origin}/?room=${roomId}&name=${playerName}`;
+      navigator.clipboard.writeText(url).then(() => {
+        addLog(`共有リンクをコピーしました: ${url}`, "system");
+        alert("共有リンクをコピーしました！");
+      });
+    }
+
+     function updateHpBar(barId, hp, isMyBar) {
+      const bar = document.getElementById(barId);
+      const percent = (hp / 50) * 100;
+      bar.style.width = percent + "%";
+
+      if (hp > 30) {
+        bar.style.backgroundColor = isMyBar ? "blue" : "red";
+        bar.style.color = "white";
+      } else if (hp > 10) {
+        bar.style.backgroundColor = isMyBar ? "lightblue" : "orange";
+        bar.style.color = "black";
+      } else if (hp > 0) {
+        bar.style.backgroundColor = isMyBar ? "navy" : "darkred";
+        bar.style.color = "white";
+          } else {
+        bar.style.backgroundColor = "gray";
+        bar.style.color = "white";
+      }
+
+      bar.textContent = hp;
+    }
+
+    function restart() {
+      socket.emit("restart", { roomId });
+      document.getElementById("restartBtn").style.display = "none";
+      addLog("再戦リクエストを送信しました", "system");
+    }
+  </script>
+</body>
+</html>
