@@ -1,30 +1,26 @@
-// server.js
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
+const path = require("path");
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 
-app.use(express.static("public"));
+app.use(express.static(path.join(__dirname, "public")));
 
 function isValidWord(word) {
   return typeof word === "string" && /^[a-z]{1,5}$/.test(word);
 }
 
 const rooms = new Map();
-/*
-room state:
-{
-  players: { A: { id, name }, B: { id, name } },
-  hp: { A: 50, B: 50 },
-  pendingWords: [], // { word, attacker, defender, timer }
-  usedWords: Set()  // 過去に使われたワード
+
+function other(side) {
+  return side === "A" ? "B" : "A";
 }
-*/
 
 io.on("connection", (socket) => {
+  // ルーム参加
   socket.on("joinRoom", ({ roomId, playerName }) => {
     if (!roomId || !playerName) return;
 
@@ -36,170 +32,144 @@ io.on("connection", (socket) => {
         usedWords: new Set(),
       });
     }
-    const state = rooms.get(roomId);
 
-    let role;
-    if (!state.players.A) {
-      role = "A";
-      state.players.A = { id: socket.id, name: playerName };
-    } else if (!state.players.B) {
-      role = "B";
-      state.players.B = { id: socket.id, name: playerName };
-    } else {
-      io.to(socket.id).emit("message", "このルームは満員です");
+    const room = rooms.get(roomId);
+
+    // プレイヤー割当
+    let side = "A";
+    if (room.players.A && !room.players.B) side = "B";
+    else if (!room.players.A && room.players.B) side = "A";
+    else if (room.players.A && room.players.B) {
+      socket.emit("roomFull");
       return;
     }
 
+    room.players[side] = { id: socket.id, name: playerName };
     socket.join(roomId);
-    socket.data.roomId = roomId;
-    socket.data.role = role;
 
-    io.to(socket.id).emit("assignedRole", { role, name: playerName });
-
-    io.to(roomId).emit(
-      "message",
-      `プレイヤー${role} (${playerName}) が参加しました`
-    );
-
-    io.to(roomId).emit("stateUpdate", {
-      hp: {
-        A: { name: state.players.A?.name || "", hp: state.hp.A },
-        B: { name: state.players.B?.name || "", hp: state.hp.B },
-      },
+    socket.emit("youAre", { side, name: playerName });
+    io.to(roomId).emit("roomState", {
+      hp: room.hp,
+      players: room.players,
     });
+    io.to(roomId).emit("message", `${playerName} が参加しました`);
   });
 
-  // 攻撃ワード送信
-  socket.on("sendWord", ({ roomId, word }) => {
-    const state = rooms.get(roomId);
-    if (!state) return;
-    const role = socket.data.role;
-    if (!role) return;
+  // ワード送信（攻撃または防御）
+  socket.on("submitWord", ({ roomId, word }) => {
+    const room = rooms.get(roomId);
+    if (!room) return;
     if (!isValidWord(word)) {
-      return io.to(socket.id).emit("message", "ワードは英小文字のみ・5文字以下です");
+      socket.emit("invalidWord");
+      return;
     }
 
-    // 使用済みチェック
-    if (state.usedWords.has(word)) {
-      return io.to(socket.id).emit("message", `「${word}」はもう使えません`);
+    const side =
+      room.players.A?.id === socket.id
+        ? "A"
+        : room.players.B?.id === socket.id
+        ? "B"
+        : null;
+    if (!side) return;
+
+    const lastAttack = room.pendingWords.at(-1);
+
+    // 防御成功
+    if (
+      lastAttack &&
+      lastAttack.defender === side &&
+      lastAttack.word === word
+    ) {
+      room.pendingWords.pop();
+      io.to(roomId).emit("defenseSuccess", {
+        word,
+        defender: side,
+        attacker: lastAttack.attacker,
+      });
+      return;
     }
 
-    const opponent = role === "A" ? "B" : "A";
-    const opponentName = state.players[opponent]?.name || opponent;
+    // 攻撃処理
+    const attacker = side;
+    const defender = other(attacker);
 
-    // 攻撃ワードをpendingWordsに追加
-    const timer = setTimeout(() => {
-      const idx = state.pendingWords.findIndex(
-        (pw) => pw.word === word && pw.attacker === role
+    if (room.usedWords.has(word)) {
+      socket.emit("wordAlreadyUsed", { word });
+      return;
+    }
+    room.usedWords.add(word);
+
+    const attack = {
+      word,
+      attacker,
+      defender,
+      createdAt: Date.now(),
+    };
+    room.pendingWords.push(attack);
+
+    io.to(roomId).emit("newAttack", { word, attacker, defender });
+
+    // 防御猶予時間：5秒
+    const DEFENSE_WINDOW_MS = 5000;
+    setTimeout(() => {
+      const idx = room.pendingWords.findIndex(
+        (a) =>
+          a.word === attack.word &&
+          a.attacker === attack.attacker &&
+          a.defender === attack.defender
       );
       if (idx !== -1) {
-        state.hp[opponent] = Math.max(0, state.hp[opponent] - 2);
-        io.to(roomId).emit(
-          "message",
-          `防御失敗！プレイヤー${role}の「${word}」で${opponentName}のHPが2減りました`
-        );
-        io.to(roomId).emit("defenseOutcome", {
-          success: false,
-          attacker: role,
-          defender: opponent,
-          word,
-          hp: { A: state.hp.A, B: state.hp.B },
+        room.pendingWords.splice(idx, 1);
+        room.hp[defender] = Math.max(0, room.hp[defender] - 2);
+        io.to(roomId).emit("damageApplied", {
+          word: attack.word,
+          attacker,
+          defender,
+          hp: room.hp,
         });
-        state.pendingWords.splice(idx, 1);
-        state.usedWords.add(word); // ★失敗でも使用済みに登録
-        checkGameOver(roomId, state);
+
+        if (room.hp[defender] <= 0) {
+          io.to(roomId).emit("gameOver", { winner: attacker });
+          room.pendingWords = [];
+          room.usedWords.clear();
+          room.hp = { A: 50, B: 50 };
+        } else {
+          io.to(roomId).emit("roomState", {
+            hp: room.hp,
+            players: room.players,
+          });
+        }
       }
-    }, 5000);
-
-    state.pendingWords.push({ word, attacker: role, defender: opponent, timer });
-
-    // 攻撃通知イベントを送信（右下ログ用）
-    io.to(roomId).emit("attackWord", { attacker: role, word });
-
-    io.to(roomId).emit(
-      "message",
-      `プレイヤー${role}が「${word}」を送信しました（防御猶予5秒）`
-    );
+    }, DEFENSE_WINDOW_MS);
   });
 
-  // 防御ワード送信（同じイベントで処理）
-  socket.on("sendWord", ({ roomId, word }) => {
-    const state = rooms.get(roomId);
-    if (!state) return;
-    const role = socket.data.role;
-    if (!role) return;
-    if (!isValidWord(word)) return;
-
-    // 自分が防御側のpendingWordsを探す
-    const idx = state.pendingWords.findIndex(
-      (pw) => pw.word === word && pw.defender === role
-    );
-    if (idx !== -1) {
-      const pw = state.pendingWords[idx];
-      clearTimeout(pw.timer);
-      io.to(roomId).emit(
-        "message",
-        `防御成功！プレイヤー${role}が「${word}」を打ち返しました`
-      );
-      io.to(roomId).emit("defenseOutcome", {
-        success: true,
-        attacker: pw.attacker,
-        defender: role,
-        word,
-        hp: { A: state.hp.A, B: state.hp.B },
-      });
-      state.pendingWords.splice(idx, 1);
-      state.usedWords.add(word); // ★成功でも使用済みに登録
-    }
-  });
-
-  socket.on("restart", ({ roomId }) => {
-    const state = rooms.get(roomId);
-    if (!state) return;
-    state.hp = { A: 50, B: 50 };
-    state.pendingWords.forEach((pw) => clearTimeout(pw.timer));
-    state.pendingWords = [];
-    state.usedWords = new Set(); // ★再戦時にリセット
-    io.to(roomId).emit("restartGame");
-    io.to(roomId).emit("stateUpdate", {
-      hp: {
-        A: state.players.A?.name ? { name: state.players.A.name, hp: 50 } : { name: "", hp: 50 },
-        B: state.players.B?.name ? { name: state.players.B.name, hp: 50 } : { name: "", hp: 50 },
-      },
-    });
-    io.to(roomId).emit("message", "=== 再戦開始 ===");
-  });
-
+  // 切断処理
   socket.on("disconnect", () => {
-    const roomId = socket.data.roomId;
-    const role = socket.data.role;
-    if (!roomId || !rooms.has(roomId)) return;
-    const state = rooms.get(roomId);
-
-    if (role && state.players[role]?.id === socket.id) {
-      delete state.players[role];
-      io.to(roomId).emit("opponentLeft");
-      io.to(roomId).emit("message", `プレイヤー${role}が退出しました`);
-    }
-
-    if (!state.players.A && !state.players.B) {
-      state.pendingWords.forEach((pw) => clearTimeout(pw.timer));
-      rooms.delete(roomId);
+    for (const [roomId, room] of rooms) {
+      let removed = null;
+      if (room.players.A?.id === socket.id) {
+        removed = "A";
+        delete room.players.A;
+      } else if (room.players.B?.id === socket.id) {
+        removed = "B";
+        delete room.players.B;
+      }
+      if (removed) {
+        io.to(roomId).emit("playerLeft", { side: removed });
+        if (!room.players.A && !room.players.B) {
+          rooms.delete(roomId);
+        } else {
+          io.to(roomId).emit("roomState", {
+            hp: room.hp,
+            players: room.players,
+          });
+        }
+      }
     }
   });
 });
-
-function checkGameOver(roomId, state) {
-  let winner = null;
-  if (state.hp.A <= 0) winner = state.players.B?.name || "B";
-  if (state.hp.B <= 0) winner = state.players.A?.name || "A";
-  if (winner) {
-    io.to(roomId).emit("gameOver", { winner });
-  }
-}
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`サーバー起動 : http://localhost:${PORT}`);
+  console.log(`Server running on port ${PORT}`);
 });
-
